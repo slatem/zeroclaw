@@ -231,6 +231,7 @@ impl Channel for SlackChannel {
         let mut discovered_channels: Vec<String> = Vec::new();
         let mut last_discovery = Instant::now();
         let mut last_ts_by_channel: HashMap<String, String> = HashMap::new();
+        let service_start_ts = Self::slack_now_ts();
 
         if let Some(ref channel_id) = scoped_channel {
             tracing::info!("Slack channel listening on #{channel_id}...");
@@ -285,10 +286,63 @@ impl Channel for SlackChannel {
                         channel_id,
                         cursor_ts
                     );
+
+                    // ── Bootstrap thread discovery ────────────────────
+                    // On first poll after startup, fetch recent messages
+                    // (without oldest filter) to discover active threads.
+                    // This recovers thread tracking lost on restart.
+                    let boot_params = vec![
+                        ("channel", channel_id.clone()),
+                        ("limit", "30".to_string()),
+                    ];
+                    if let Ok(boot_resp) = self
+                        .http_client()
+                        .get("https://slack.com/api/conversations.history")
+                        .bearer_auth(&self.bot_token)
+                        .query(&boot_params)
+                        .send()
+                        .await
+                    {
+                        if let Ok(boot_data) = boot_resp.json::<serde_json::Value>().await {
+                            if let Some(msgs) = boot_data.get("messages").and_then(|m| m.as_array()) {
+                                let mut thread_count = 0u32;
+                                for msg in msgs.iter() {
+                                    let rc = msg.get("reply_count")
+                                        .and_then(|r| r.as_u64())
+                                        .unwrap_or(0);
+                                    if rc == 0 {
+                                        continue;
+                                    }
+                                    let ts = msg.get("ts")
+                                        .and_then(|t| t.as_str())
+                                        .unwrap_or("");
+                                    if ts.is_empty() {
+                                        continue;
+                                    }
+                                    let tkey = format!("thread_{}_{}", channel_id, ts);
+                                    if !last_ts_by_channel.contains_key(&tkey) {
+                                        // Set cursor to service start time so
+                                        // only replies after startup are processed.
+                                        last_ts_by_channel.insert(
+                                            tkey, service_start_ts.clone()
+                                        );
+                                        thread_count += 1;
+                                    }
+                                }
+                                if thread_count > 0 {
+                                    tracing::info!(
+                                        "Slack: bootstrapped {} active thread(s) for channel {}",
+                                        thread_count,
+                                        channel_id
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
                 let params = vec![
                     ("channel", channel_id.clone()),
-                    ("limit", "10".to_string()),
+                    ("limit", "20".to_string()),
                     ("oldest", cursor_ts),
                 ];
 
@@ -371,8 +425,109 @@ impl Channel for SlackChannel {
                             thread_ts: Self::inbound_thread_ts(msg, ts),
                         };
 
+
+                        // Register this message as an active thread
+                        let tkey = format!("thread_{}_{}", channel_id, ts);
+                        if !last_ts_by_channel.contains_key(&tkey) {
+                            last_ts_by_channel.insert(tkey, ts.to_string());
+                        }
                         if tx.send(channel_msg).await.is_err() {
                             return Ok(());
+                        }
+                    }
+                }
+
+                // ── Thread reply polling ──────────────────────────────
+                // After processing top-level messages, poll active threads
+                // for new replies. conversations.history does not return
+                // messages sent inside threads.
+                let thread_key_prefix = format!("thread_{}_", channel_id);
+                let active_thread_roots: Vec<String> = last_ts_by_channel
+                    .keys()
+                    .filter(|k| k.starts_with(&thread_key_prefix))
+                    .cloned()
+                    .collect();
+
+                for thread_key in &active_thread_roots {
+                    let thread_ts_root = thread_key
+                        .strip_prefix(&thread_key_prefix)
+                        .unwrap_or("")
+                        .to_string();
+                    if thread_ts_root.is_empty() {
+                        continue;
+                    }
+
+                    let thread_cursor = last_ts_by_channel
+                        .get(thread_key)
+                        .cloned()
+                        .unwrap_or_default();
+
+                    let thread_params = vec![
+                        ("channel", channel_id.clone()),
+                        ("ts", thread_ts_root.clone()),
+                        ("limit", "10".to_string()),
+                        ("oldest", thread_cursor.clone()),
+                    ];
+
+                    let thread_resp = match self
+                        .http_client()
+                        .get("https://slack.com/api/conversations.replies")
+                        .bearer_auth(&self.bot_token)
+                        .query(&thread_params)
+                        .send()
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => {
+                            tracing::debug!("Slack thread poll error: {e}");
+                            continue;
+                        }
+                    };
+
+                    let thread_data: serde_json::Value = match thread_resp.json().await {
+                        Ok(d) => d,
+                        Err(_) => continue,
+                    };
+
+                    if thread_data.get("ok") != Some(&serde_json::Value::Bool(true)) {
+                        last_ts_by_channel.remove(thread_key);
+                        continue;
+                    }
+
+                    if let Some(replies) = thread_data.get("messages").and_then(|m| m.as_array()) {
+                        for msg in replies.iter() {
+                            let ts = msg.get("ts").and_then(|t| t.as_str()).unwrap_or("");
+                            let user = msg
+                                .get("user")
+                                .and_then(|u| u.as_str())
+                                .unwrap_or("unknown");
+                            let text = msg.get("text").and_then(|t| t.as_str()).unwrap_or("");
+
+                            if user == bot_user_id || !self.is_user_allowed(user) {
+                                continue;
+                            }
+                            if text.is_empty() || ts <= thread_cursor.as_str() {
+                                continue;
+                            }
+
+                            last_ts_by_channel.insert(thread_key.clone(), ts.to_string());
+
+                            let channel_msg = ChannelMessage {
+                                id: format!("slack_{channel_id}_{ts}"),
+                                sender: user.to_string(),
+                                reply_target: channel_id.clone(),
+                                content: text.to_string(),
+                                channel: "slack".to_string(),
+                                timestamp: std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_secs(),
+                                thread_ts: Some(thread_ts_root.clone()),
+                            };
+
+                            if tx.send(channel_msg).await.is_err() {
+                                return Ok(());
+                            }
                         }
                     }
                 }
